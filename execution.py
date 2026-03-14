@@ -41,6 +41,7 @@ from comfy_execution.utils import CurrentNodeContext
 from comfy_api.internal import _ComfyNodeInternal, _NodeOutputInternal, first_real_override, is_class, make_locked_method_func
 from comfy_api.latest import io, _io
 from comfy_execution.cache_provider import _has_cache_providers, _get_cache_providers, _logger as _cache_logger
+from comfy.execution_metrics import metrics as execution_metrics
 
 
 class ExecutionResult(Enum):
@@ -428,6 +429,7 @@ async def execute(server, dynprompt, caches, current_item, extra_data, executed,
                 ui_outputs[unique_id] = cached.ui
         get_progress_state().finish_progress(unique_id)
         execution_list.cache_update(unique_id, cached)
+        execution_metrics.finish_node(unique_id, success=True, cached=True)
         return (ExecutionResult.SUCCESS, None, None)
 
     input_data_all = None
@@ -470,6 +472,7 @@ async def execute(server, dynprompt, caches, current_item, extra_data, executed,
             has_subgraph = False
         else:
             get_progress_state().start_progress(unique_id)
+            execution_metrics.start_node(unique_id, class_type)
             input_data_all, missing_keys, v3_data = get_input_data(inputs, class_def, unique_id, execution_list, dynprompt, extra_data)
             if server.client_id is not None:
                 server.last_node_id = display_node_id
@@ -593,6 +596,7 @@ async def execute(server, dynprompt, caches, current_item, extra_data, executed,
 
     except comfy.model_management.InterruptProcessingException as iex:
         logging.info("Processing interrupted")
+        execution_metrics.finish_node(unique_id, success=False, error_message="Processing interrupted")
 
         # skip formatting inputs/outputs
         error_details = {
@@ -614,10 +618,9 @@ async def execute(server, dynprompt, caches, current_item, extra_data, executed,
         tips = ""
 
         if comfy.model_management.is_oom(ex):
-            tips = "This error means you ran out of memory on your GPU.\n\nTIPS: If the workflow worked before you might have accidentally set the batch_size to a large number."
-            logging.info("Memory summary: {}".format(comfy.model_management.debug_memory_summary()))
-            logging.error("Got an OOM, unloading all loaded models.")
-            comfy.model_management.unload_all_models()
+            tips = "This error means you ran out of memory on your GPU.\n\nTIPS: If the workflow worked before you might have accidentally set the batch_size to a large number. Try reducing batch_size, image resolution, or closing other GPU-intensive applications."
+            logging.error("OOM detected during execution of node '%s' (type: %s). Performing emergency memory cleanup.", unique_id, class_type)
+            comfy.model_management.emergency_memory_cleanup()
         elif isinstance(ex, RuntimeError) and ("mat1 and mat2 shapes" in str(ex)) and "Sampler" in class_type:
             tips = "\n\nTIPS: If you have any \"Load CLIP\" or \"*CLIP Loader\" nodes in your workflow connected to this sampler node make sure the correct file(s) and type is selected."
 
@@ -629,8 +632,10 @@ async def execute(server, dynprompt, caches, current_item, extra_data, executed,
             "current_inputs": input_data_formatted
         }
 
+        execution_metrics.finish_node(unique_id, success=False, error_message=str(ex))
         return (ExecutionResult.FAILURE, error_details, ex)
 
+    execution_metrics.finish_node(unique_id, success=True)
     get_progress_state().finish_progress(unique_id)
     executed.add(unique_id)
 
@@ -714,6 +719,7 @@ class PromptExecutor:
         self.status_messages = []
         self.add_message("execution_start", { "prompt_id": prompt_id}, broadcast=False)
 
+        execution_metrics.start_prompt(prompt_id, node_count=len(prompt))
         self._notify_prompt_lifecycle("start", prompt_id)
 
         try:
@@ -759,6 +765,11 @@ class PromptExecutor:
                     self.success = result != ExecutionResult.FAILURE
                     if result == ExecutionResult.FAILURE:
                         self.handle_execution_error(prompt_id, dynamic_prompt.original_prompt, current_outputs, executed, error, ex)
+                        execution_metrics.finish_prompt(
+                            prompt_id, success=False,
+                            error_node_id=error.get("node_id", "") if error else "",
+                            error_message=error.get("exception_message", "") if error else str(ex),
+                        )
                         break
                     elif result == ExecutionResult.PENDING:
                         execution_list.unstage_node_execution()
@@ -767,6 +778,7 @@ class PromptExecutor:
                     self.caches.outputs.poll(ram_headroom=self.cache_args["ram"])
                 else:
                     # Only execute when the while-loop ends without break
+                    execution_metrics.finish_prompt(prompt_id, success=True)
                     self.add_message("execution_success", { "prompt_id": prompt_id }, broadcast=False)
 
                 ui_outputs = {}

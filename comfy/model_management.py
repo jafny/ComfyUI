@@ -1766,6 +1766,68 @@ def debug_memory_summary():
         return torch.cuda.memory.memory_summary()
     return ""
 
+
+def get_memory_status() -> dict:
+    """Get a comprehensive memory status report for diagnostics.
+
+    Returns a dict with RAM and VRAM usage information suitable for
+    the health check endpoint and monitoring.
+    """
+    device = get_torch_device()
+    cpu_device = torch.device("cpu")
+
+    ram_total = get_total_memory(cpu_device)
+    ram_free = get_free_memory(cpu_device)
+    vram_total, torch_vram_total = get_total_memory(device, torch_total_too=True)
+    vram_free, torch_vram_free = get_free_memory(device, torch_free_too=True)
+
+    return {
+        "ram": {
+            "total_bytes": ram_total,
+            "free_bytes": ram_free,
+            "used_bytes": ram_total - ram_free,
+            "usage_percent": round((1 - ram_free / ram_total) * 100, 1) if ram_total > 0 else 0,
+        },
+        "vram": {
+            "total_bytes": vram_total,
+            "free_bytes": vram_free,
+            "used_bytes": vram_total - vram_free,
+            "usage_percent": round((1 - vram_free / vram_total) * 100, 1) if vram_total > 0 else 0,
+            "torch_total_bytes": torch_vram_total,
+            "torch_free_bytes": torch_vram_free,
+        },
+    }
+
+
+def emergency_memory_cleanup():
+    """Aggressive memory cleanup when OOM conditions are detected.
+
+    This unloads all models, clears caches, runs garbage collection,
+    and empties device caches. Use sparingly as it will clear all
+    loaded model state.
+    """
+    logging.warning("Emergency memory cleanup initiated")
+
+    # Unload all models from device
+    unload_all_models()
+
+    # Force garbage collection
+    gc.collect()
+
+    # Empty device cache
+    soft_empty_cache(force=True)
+
+    # Run GC again after cache clear
+    gc.collect()
+
+    status = get_memory_status()
+    logging.info(
+        "Memory after cleanup - RAM: %.1f%% used, VRAM: %.1f%% used",
+        status["ram"]["usage_percent"],
+        status["vram"]["usage_percent"],
+    )
+
+
 class InterruptProcessingException(Exception):
     pass
 

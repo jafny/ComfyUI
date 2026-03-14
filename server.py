@@ -3,6 +3,7 @@ import sys
 import asyncio
 import traceback
 import time
+import platform
 
 import nodes
 import folder_paths
@@ -45,8 +46,12 @@ from typing import Optional, Union
 from api_server.routes.internal.internal_routes import InternalRoutes
 from protocol import BinaryEventTypes
 
-# Import cache control middleware
+# Import middleware
 from middleware.cache_middleware import cache_control
+from middleware.request_middleware import request_id_middleware
+
+# Import execution metrics
+from comfy.execution_metrics import metrics as execution_metrics
 
 if args.enable_manager:
     import comfyui_manager
@@ -197,6 +202,7 @@ class PromptServer():
     def __init__(self, loop):
         PromptServer.instance = self
 
+        self._start_time = time.monotonic()
         self.user_manager = UserManager()
         self.model_file_manager = ModelFileManager()
         self.custom_node_manager = CustomNodeManager()
@@ -210,7 +216,7 @@ class PromptServer():
         self.client_session:Optional[aiohttp.ClientSession] = None
         self.number = 0
 
-        middlewares = [cache_control, deprecation_warning]
+        middlewares = [request_id_middleware, cache_control, deprecation_warning]
         if args.enable_compress_response_body:
             middlewares.append(compress_body)
 
@@ -261,7 +267,8 @@ class PromptServer():
             # Store WebSocket for backward compatibility
             self.sockets[sid] = ws
             # Store metadata separately
-            self.sockets_metadata[sid] = {"feature_flags": {}}
+            self.sockets_metadata[sid] = {"feature_flags": {}, "connected_at": time.time()}
+            logging.info("WebSocket client connected: %s (total: %d)", sid[:8], len(self.sockets))
 
             try:
                 # Send initial state to the new client
@@ -305,6 +312,7 @@ class PromptServer():
             finally:
                 self.sockets.pop(sid, None)
                 self.sockets_metadata.pop(sid, None)
+                logging.info("WebSocket client disconnected: %s (remaining: %d)", sid[:8], len(self.sockets))
             return ws
 
         @routes.get("/")
@@ -643,6 +651,118 @@ class PromptServer():
             }
             return web.json_response(system_stats)
 
+        @routes.get("/api/v2/health")
+        async def health_check(request):
+            """Health check endpoint for load balancers and monitoring.
+
+            Returns system health status including queue depth, memory pressure,
+            and whether the system can accept new prompts.
+            """
+            queue_remaining = self.prompt_queue.get_tasks_remaining()
+
+            # Check memory status
+            device = comfy.model_management.get_torch_device()
+            cpu_device = comfy.model_management.torch.device("cpu")
+            ram_free = comfy.model_management.get_free_memory(cpu_device)
+            ram_total = comfy.model_management.get_total_memory(cpu_device)
+            vram_free, _ = comfy.model_management.get_free_memory(device, torch_free_too=True)
+            vram_total, _ = comfy.model_management.get_total_memory(device, torch_total_too=True)
+
+            ram_usage_pct = (1 - ram_free / ram_total) * 100 if ram_total > 0 else 0
+            vram_usage_pct = (1 - vram_free / vram_total) * 100 if vram_total > 0 else 0
+
+            # Determine health status
+            status = "healthy"
+            issues = []
+
+            if ram_usage_pct > 95:
+                status = "degraded"
+                issues.append("RAM usage above 95%")
+            if vram_usage_pct > 95:
+                status = "degraded"
+                issues.append("VRAM usage above 95%")
+            if queue_remaining > 100:
+                status = "degraded"
+                issues.append(f"Queue depth is {queue_remaining}")
+
+            health = {
+                "status": status,
+                "version": __version__,
+                "uptime_seconds": round(time.monotonic() - self._start_time, 1),
+                "queue_depth": queue_remaining,
+                "connected_clients": len(self.sockets),
+                "memory": {
+                    "ram_usage_percent": round(ram_usage_pct, 1),
+                    "vram_usage_percent": round(vram_usage_pct, 1),
+                },
+                "issues": issues,
+            }
+
+            status_code = 200 if status == "healthy" else 503
+            return web.json_response(health, status=status_code)
+
+        @routes.get("/api/v2/metrics")
+        async def get_metrics(request):
+            """Get execution performance metrics.
+
+            Returns aggregate and per-node-type execution statistics,
+            recent prompt history, and currently executing prompt info.
+            """
+            return web.json_response(execution_metrics.get_summary())
+
+        @routes.get("/api/v2/diagnostics")
+        async def get_diagnostics(request):
+            """Get comprehensive system diagnostics for debugging.
+
+            Returns detailed info about the runtime environment, loaded nodes,
+            custom nodes, and configuration.
+            """
+            device = comfy.model_management.get_torch_device()
+            device_name = comfy.model_management.get_torch_device_name(device)
+
+            loaded_nodes = list(nodes.NODE_CLASS_MAPPINGS.keys())
+            node_categories = {}
+            for name in loaded_nodes:
+                try:
+                    cls = nodes.NODE_CLASS_MAPPINGS[name]
+                    cat = getattr(cls, "CATEGORY", "uncategorized")
+                    node_categories.setdefault(cat, []).append(name)
+                except Exception:
+                    pass
+
+            diagnostics = {
+                "version": __version__,
+                "python": {
+                    "version": sys.version,
+                    "executable": sys.executable,
+                    "platform": sys.platform,
+                },
+                "system": {
+                    "os": platform.system(),
+                    "os_version": platform.version(),
+                    "machine": platform.machine(),
+                    "processor": platform.processor(),
+                },
+                "pytorch": {
+                    "version": comfy.model_management.torch_version,
+                    "device": str(device),
+                    "device_name": device_name,
+                    "cuda_available": getattr(comfy.model_management.torch.cuda, "is_available", lambda: False)(),
+                },
+                "nodes": {
+                    "total_loaded": len(loaded_nodes),
+                    "categories": {k: len(v) for k, v in sorted(node_categories.items())},
+                },
+                "configuration": {
+                    "cache_type": "lru" if args.cache_lru > 0 else ("ram_pressure" if args.cache_ram > 0 else ("none" if args.cache_none else "classic")),
+                    "preview_method": args.preview_method.value if hasattr(args.preview_method, "value") else str(args.preview_method),
+                    "max_upload_size_mb": args.max_upload_size,
+                    "listen_address": args.listen,
+                    "port": args.port,
+                },
+            }
+            return web.json_response(diagnostics)
+
         @routes.get("/features")
         async def get_features(request):
             return web.json_response(feature_flags.get_server_features())
@@ -868,8 +988,22 @@ class PromptServer():
 
         @routes.post("/prompt")
         async def post_prompt(request):
-            logging.info("got prompt")
-            json_data =  await request.json()
+            request_id = request.get("request_id", "unknown")
+            logging.info("Received prompt submission [req_id=%s]", request_id)
+
+            try:
+                json_data = await request.json()
+            except json.JSONDecodeError:
+                return web.json_response({
+                    "error": {
+                        "type": "invalid_json",
+                        "message": "Request body is not valid JSON",
+                        "details": "Ensure the request body contains valid JSON",
+                        "extra_info": {}
+                    },
+                    "node_errors": {}
+                }, status=400)
+
             json_data = self.trigger_on_prompt(json_data)
 
             if "number" in json_data:
@@ -907,10 +1041,16 @@ class PromptServer():
                             sensitive[sensitive_val] = extra_data.pop(sensitive_val)
                     extra_data["create_time"] = int(time.time() * 1000)  # timestamp in milliseconds
                     self.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs_to_execute, sensitive))
+                    node_count = len(prompt)
+                    queue_size = self.prompt_queue.get_tasks_remaining()
+                    logging.info(
+                        "Prompt %s queued (%d nodes, queue depth: %d) [req_id=%s]",
+                        prompt_id[:8], node_count, queue_size, request_id,
+                    )
                     response = {"prompt_id": prompt_id, "number": number, "node_errors": valid[3]}
                     return web.json_response(response)
                 else:
-                    logging.warning("invalid prompt: {}".format(valid[1]))
+                    logging.warning("Invalid prompt rejected [req_id=%s]: %s", request_id, valid[1])
                     return web.json_response({"error": valid[1], "node_errors": valid[3]}, status=400)
             else:
                 error = {
@@ -1194,7 +1334,7 @@ class PromptServer():
             scheme = "https"
 
         if verbose:
-            logging.info("Starting server\n")
+            logging.info("Starting ComfyUI server...")
         for addr in addresses:
             address = addr[0]
             port = addr[1]
@@ -1211,7 +1351,7 @@ class PromptServer():
                 address_print = address
 
             if verbose:
-                logging.info("To see the GUI go to: {}://{}:{}".format(scheme, address_print, port))
+                logging.info("ComfyUI available at: %s://%s:%s", scheme, address_print, port)
 
         if call_on_start is not None:
             call_on_start(scheme, self.address, self.port)

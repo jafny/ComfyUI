@@ -254,6 +254,7 @@ def prompt_worker(q, server_instance):
     last_gc_collect = 0
     need_gc = False
     gc_collect_interval = 10.0
+    prompts_processed = 0
 
     while True:
         timeout = 1000.0
@@ -266,14 +267,23 @@ def prompt_worker(q, server_instance):
             execution_start_time = time.perf_counter()
             prompt_id = item[1]
             server_instance.last_prompt_id = prompt_id
+            prompts_processed += 1
 
             sensitive = item[5]
             extra_data = item[3].copy()
             for k in sensitive:
                 extra_data[k] = sensitive[k]
 
+            node_count = len(item[2]) if isinstance(item[2], dict) else 0
+            logging.info("Executing prompt %s (%d nodes, #%d in session)", prompt_id[:8], node_count, prompts_processed)
+
             asset_seeder.pause()
-            e.execute(item[2], prompt_id, extra_data, item[4])
+            try:
+                e.execute(item[2], prompt_id, extra_data, item[4])
+            except Exception as ex:
+                logging.error("Fatal error executing prompt %s: %s", prompt_id[:8], ex)
+                e.success = False
+
             need_gc = True
 
             remove_sensitive = lambda prompt: prompt[:5] + prompt[6:]
@@ -289,12 +299,14 @@ def prompt_worker(q, server_instance):
             current_time = time.perf_counter()
             execution_time = current_time - execution_start_time
 
+            status_str = "successfully" if e.success else "with errors"
+
             # Log Time in a more readable way after 10 minutes
             if execution_time > 600:
-                execution_time = time.strftime("%H:%M:%S", time.gmtime(execution_time))
-                logging.info(f"Prompt executed in {execution_time}")
+                time_str = time.strftime("%H:%M:%S", time.gmtime(execution_time))
+                logging.info("Prompt %s executed %s in %s", prompt_id[:8], status_str, time_str)
             else:
-                logging.info("Prompt executed in {:.2f} seconds".format(execution_time))
+                logging.info("Prompt %s executed %s in %.2f seconds", prompt_id[:8], status_str, execution_time)
 
         flags = q.get_flags()
         free_memory = flags.get("free_memory", False)
@@ -458,15 +470,57 @@ def start_comfyui(asyncio_loop=None):
     return asyncio_loop, prompt_server, start_all
 
 
-if __name__ == "__main__":
-    # Running directly, just start ComfyUI.
-    logging.info("Python version: {}".format(sys.version))
-    logging.info("ComfyUI version: {}".format(comfyui_version.__version__))
+def print_startup_banner():
+    """Print the ComfyUI 2.0 startup banner with system information."""
+    import platform
+
+    banner = """
+ ██████╗ ██████╗ ███╗   ███╗███████╗██╗   ██╗██╗   ██╗██╗    ██████╗
+██╔════╝██╔═══██╗████╗ ████║██╔════╝╚██╗ ██╔╝██║   ██║██║    ╚════██╗
+██║     ██║   ██║██╔████╔██║█████╗   ╚████╔╝ ██║   ██║██║     █████╔╝
+██║     ██║   ██║██║╚██╔╝██║██╔══╝    ╚██╔╝  ██║   ██║██║    ██╔═══╝
+╚██████╗╚██████╔╝██║ ╚═╝ ██║██║        ██║   ╚██████╔╝██║    ███████╗
+ ╚═════╝ ╚═════╝ ╚═╝     ╚═╝╚═╝        ╚═╝    ╚═════╝ ╚═╝    ╚══════╝
+"""
+    print(banner)
+
+    logging.info("=" * 60)
+    logging.info("ComfyUI %s", comfyui_version.__version__)
+    logging.info("=" * 60)
+    logging.info("Python %s", sys.version.split()[0])
+    logging.info("Platform: %s %s (%s)", platform.system(), platform.release(), platform.machine())
+
     for package in ("comfy-aimdo", "comfy-kitchen"):
         try:
-            logging.info("{} version: {}".format(package, importlib.metadata.version(package)))
-        except:
+            logging.info("%s: %s", package, importlib.metadata.version(package))
+        except Exception:
             pass
+
+    # GPU info
+    try:
+        device = comfy.model_management.get_torch_device()
+        device_name = comfy.model_management.get_torch_device_name(device)
+        vram_total, _ = comfy.model_management.get_total_memory(device, torch_total_too=True)
+        vram_gb = vram_total / (1024**3)
+        logging.info("GPU: %s (%.1f GB VRAM)", device_name, vram_gb)
+    except Exception:
+        logging.info("GPU: Not available")
+
+    logging.info("PyTorch: %s", comfy.model_management.torch_version)
+    logging.info("=" * 60)
+
+    # New v2 features
+    logging.info("New in v2.0:")
+    logging.info("  Health check:  GET /api/v2/health")
+    logging.info("  Metrics:       GET /api/v2/metrics")
+    logging.info("  Diagnostics:   GET /api/v2/diagnostics")
+    logging.info("  Structured logs: COMFYUI_LOG_FORMAT=json")
+    logging.info("=" * 60)
+
+
+if __name__ == "__main__":
+    # Running directly, just start ComfyUI.
+    print_startup_banner()
 
     if sys.version_info.major == 3 and sys.version_info.minor < 10:
         logging.warning("WARNING: You are using a python version older than 3.10, please upgrade to a newer one. 3.12 and above is recommended.")
@@ -477,7 +531,8 @@ if __name__ == "__main__":
         app.logger.print_startup_warnings()
         event_loop.run_until_complete(x)
     except KeyboardInterrupt:
-        logging.info("\nStopped server")
+        logging.info("\nGracefully shutting down ComfyUI...")
+        logging.info("Server stopped.")
     finally:
         asset_seeder.shutdown()
         cleanup_temp()
